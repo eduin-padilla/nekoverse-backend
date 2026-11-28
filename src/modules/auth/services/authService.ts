@@ -5,8 +5,11 @@ import { UserModel } from "../models/userModel.js";
 import type { ChangePasswordInput, LoginInput, RegisterInput, UpdateProfileInput } from "../schemas/authSchema.js";
 import { env } from "../../../config/env.js";
 import { SESSION_SECONDS } from "../sessionCookie.js";
+import { runPasswordWork } from "./passwordWorkLimit.js";
 
 const SALT_ROUNDS = 12;
+// Generated from random bytes at the same bcrypt cost as newly created passwords.
+const DUMMY_PASSWORD_HASH = "$2b$12$VkRIz9QtSqEfnjK5nHKCKehj8W5AvMZEAxGY/5tH7l2/W7JHjiPf6";
 const SESSION_EXPIRED = "La sesión ha expirado. Inicia sesión nuevamente";
 
 function userConflict() {
@@ -31,7 +34,7 @@ export async function registerUser(data: RegisterInput) {
     throw userConflict();
   }
 
-  const hashedPassword = await bcrypt.hash(data.password, SALT_ROUNDS);
+  const hashedPassword = await runPasswordWork(() => bcrypt.hash(data.password, SALT_ROUNDS));
 
   const user = await UserModel.create({
     username: data.username,
@@ -51,13 +54,10 @@ export async function registerUser(data: RegisterInput) {
 export async function loginUser(data: LoginInput) {
   const user = await UserModel.findOne({ email: data.email }).select("+password");
 
-  if (!user || !user.isActive) {
-    throw Object.assign(new Error("Credenciales incorrectas"), { statusCode: 401 });
-  }
+  const hash = user?.isActive ? user.password : DUMMY_PASSWORD_HASH;
+  const passwordMatches = await runPasswordWork(() => bcrypt.compare(data.password, hash));
 
-  const passwordMatches = await bcrypt.compare(data.password, user.password);
-
-  if (!passwordMatches) {
+  if (!user?.isActive || !passwordMatches) {
     throw Object.assign(new Error("Credenciales incorrectas"), { statusCode: 401 });
   }
   const sessionId = randomUUID();
@@ -110,13 +110,12 @@ export async function changeUserPassword(userId: string, tokenVersion: number, d
 
   if (user.tokenVersion !== tokenVersion) throw Object.assign(new Error(SESSION_EXPIRED), { statusCode: 401 });
 
-  const passwordMatches = await bcrypt.compare(data.currentPassword, user.password);
-
-  if (!passwordMatches) {
-    throw Object.assign(new Error("La contraseña actual es incorrecta"), { statusCode: 400 });
-  }
-
-  const hashedPassword = await bcrypt.hash(data.newPassword, SALT_ROUNDS);
+  const hashedPassword = await runPasswordWork(async () => {
+    if (!await bcrypt.compare(data.currentPassword, user.password)) {
+      throw Object.assign(new Error("La contraseña actual es incorrecta"), { statusCode: 400 });
+    }
+    return bcrypt.hash(data.newPassword, SALT_ROUNDS);
+  });
 
   const result = await UserModel.updateOne(
     { _id: userId, isActive: true, tokenVersion },

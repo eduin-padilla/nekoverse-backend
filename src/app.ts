@@ -20,6 +20,7 @@ app.use(
     origin: (origin, callback) => callback(null, origin === clientOrigin),
     credentials: true,
     allowedHeaders: ["Content-Type", "Authorization", "X-Neko-CSRF", "X-Neko-Session"],
+    exposedHeaders: ["Retry-After"],
   }),
 );
 

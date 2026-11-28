@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from "express";
-import { registerSchema, loginSchema, updateProfileSchema, changePasswordSchema } from "../schemas/authSchema.js";
+import { registerSchema, updateProfileSchema, changePasswordSchema } from "../schemas/authSchema.js";
+import type { LoginLocals } from "../middlewares/validateLogin.js";
 import { getUserProfile, loginUser, registerUser, updateUserProfile, changeUserPassword, logoutUser } from "../services/authService.js";
 import type { AuthenticatedRequest } from "../../../middlewares/authMiddleware.js";
 import { clearSessionCookie, readSessionCookie, SESSION_HEADER, sessionChanged, setSessionCookie, verifySessionToken } from "../sessionCookie.js";
@@ -21,15 +22,9 @@ export async function registerController(req: Request, res: Response, next: Next
   }
 }
 
-export async function loginController(req: Request, res: Response, next: NextFunction) {
+export async function loginController(_req: Request, res: Response<unknown, LoginLocals>, next: NextFunction) {
   try {
-    const validation = loginSchema.safeParse(req.body);
-
-    if (!validation.success) {
-      return res.status(400).json({ success: false, errors: validation.error.flatten() });
-    }
-
-    const { token, sessionId, user } = await loginUser(validation.data);
+    const { token, sessionId, user } = await loginUser(res.locals.loginInput);
     setSessionCookie(res, token);
 
     return res.status(200).json({ success: true, message: "Inicio de sesión exitoso", data: { sessionId, user } });

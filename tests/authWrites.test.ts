@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
 import { Types } from "mongoose";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import app from "../src/app.js";
 import { changePasswordSchema, registerSchema } from "../src/modules/auth/schemas/authSchema.js";
 
@@ -35,6 +35,7 @@ let originalHash: string;
 let passwordHash: string;
 let server: ReturnType<typeof app.listen>;
 let authUrl: string;
+let clock = Date.now();
 
 function postLogout(token: string) {
   return fetch(`${authUrl}/logout`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
@@ -183,6 +184,8 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(clock += 31 * 60_000);
   tokenVersion = 0;
   passwordHash = originalHash;
   save.mockReset().mockResolvedValue(undefined);
@@ -209,6 +212,8 @@ beforeEach(() => {
     },
   }));
 });
+
+afterEach(() => vi.useRealTimers());
 
 describe("PATCH /api/v1/auth/change-password", () => {
   const next = "nueva-contraseña-segura";
