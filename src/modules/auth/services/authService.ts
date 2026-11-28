@@ -1,8 +1,10 @@
 import bcrypt from "bcrypt";
+import { randomUUID } from "node:crypto";
 import jwt from "jsonwebtoken";
 import { UserModel } from "../models/userModel.js";
 import type { ChangePasswordInput, LoginInput, RegisterInput, UpdateProfileInput } from "../schemas/authSchema.js";
 import { env } from "../../../config/env.js";
+import { SESSION_SECONDS } from "../sessionCookie.js";
 
 const SALT_ROUNDS = 12;
 const SESSION_EXPIRED = "La sesión ha expirado. Inicia sesión nuevamente";
@@ -58,10 +60,13 @@ export async function loginUser(data: LoginInput) {
   if (!passwordMatches) {
     throw Object.assign(new Error("Credenciales incorrectas"), { statusCode: 401 });
   }
-  const token = jwt.sign({ sub: user._id.toString(), role: user.role, tokenVersion: user.tokenVersion }, env.JWT_SECRET, { expiresIn: "7d" });
+  const sessionId = randomUUID();
+  const token = jwt.sign({ sub: user._id.toString(), role: user.role, tokenVersion: user.tokenVersion }, env.JWT_SECRET, {
+    expiresIn: SESSION_SECONDS, jwtid: sessionId, algorithm: "HS256",
+  });
 
   return {
-    token,user: {
+    token, sessionId, user: {
     id: user._id, 
     username: user.username, 
     email: user.email,

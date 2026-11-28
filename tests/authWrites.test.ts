@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { randomUUID } from "node:crypto";
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
 import { Types } from "mongoose";
@@ -16,7 +17,7 @@ const { jwtSecret, findById, findOne, updateOne, create } = vi.hoisted(() => ({
   }>(),
 }));
 
-vi.mock("../src/config/env.js", () => ({ env: { JWT_SECRET: jwtSecret, CLIENT_URL: "http://localhost:5173" } }));
+vi.mock("../src/config/env.js", () => ({ env: { JWT_SECRET: jwtSecret, CLIENT_URL: "http://localhost:5173", NODE_ENV: "production" } }));
 vi.mock("../src/modules/auth/models/userModel.js", () => ({ UserModel: { findById, findOne, updateOne, create } }));
 
 const user = { _id: new Types.ObjectId(), username: "neko", email: "neko@example.test", role: "user", isActive: true };
@@ -27,6 +28,8 @@ const readUser = vi.fn<() => Promise<typeof user & { tokenVersion: number }>>();
 const beforeWrite = vi.fn<() => Promise<void>>();
 const save = vi.fn<() => Promise<void>>();
 const expiredSession = { success: false, message: "La sesión ha expirado. Inicia sesión nuevamente" };
+const origin = "http://localhost:5173";
+const browserHeaders = { Origin: origin, "X-Neko-CSRF": "1", "Content-Type": "application/json" };
 let tokenVersion: number;
 let originalHash: string;
 let passwordHash: string;
@@ -49,9 +52,111 @@ function patch(path: string, token: string, data: object) {
 
 function login(password: string) {
   return fetch(`${authUrl}/login`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: user.email, password }),
+    method: "POST", headers: browserHeaders, body: JSON.stringify({ email: user.email, password }),
   });
 }
+
+function loginToken(response: Response) {
+  const cookie = response.headers.getSetCookie()[0];
+  if (!cookie) throw new Error("Falta la cookie del login");
+  return cookie.split(";")[0]!.slice(cookie.indexOf("=") + 1);
+}
+
+async function browserLogin() {
+  const response = await login(password);
+  expect(response.status).toBe(200);
+  const cookie = response.headers.getSetCookie()[0]!;
+  const { data } = await response.json() as { data: { sessionId: string } };
+  expect(data).not.toHaveProperty("token");
+  return { cookie, pair: cookie.split(";")[0]!, sessionId: data.sessionId };
+}
+
+describe("Sesiones de navegador", () => {
+  it("emite una cookie persistente HttpOnly y /me confirma su identificador", async () => {
+    const { cookie, pair, sessionId } = await browserLogin();
+    for (const attribute of ["__Host-neko_session=", "Path=/", "Max-Age=604800", "HttpOnly", "SameSite=Lax", "Secure"]) {
+      expect(cookie).toContain(attribute);
+    }
+    expect(cookie).not.toContain("Domain=");
+    const response = await fetch(`${authUrl}/me`, { headers: { Cookie: pair, Origin: origin } });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.getSetCookie()).toEqual([]);
+    const { sessionId: restored } = await response.json() as { sessionId: string };
+    expect(restored).toBe(sessionId);
+  });
+
+  it("rechaza cookies caducadas sin borrar una cookie de un login posterior", async () => {
+    const old = jwt.sign({ sub: userId, tokenVersion: 0 }, jwtSecret, { expiresIn: -10, jwtid: randomUUID() });
+    const response = await fetch(`${authUrl}/me`, { headers: { Cookie: `__Host-neko_session=${old}` } });
+    expect(response.status).toBe(401);
+    expect(response.headers.getSetCookie()).toEqual([]);
+  });
+
+  it("un logout de una pestaña antigua no puede borrar la nueva cookie", async () => {
+    const old = await browserLogin();
+    const fresh = await browserLogin();
+    expect(fresh.sessionId).not.toBe(old.sessionId);
+    const response = await fetch(`${authUrl}/logout`, { method: "POST",
+      headers: { ...browserHeaders, Cookie: fresh.pair, "X-Neko-Session": old.sessionId },
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "SESSION_CHANGED" });
+    expect(response.headers.getSetCookie()).toEqual([]);
+    expect(updateOne).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("distingue el cierre global del cierre en el navegador (local=%s)", async local => {
+    const first = await browserLogin();
+    const other = await browserLogin();
+    const response = await fetch(`${authUrl}/logout${local ? "/local" : ""}`, { method: "POST",
+      headers: { ...browserHeaders, Cookie: first.pair, "X-Neko-Session": first.sessionId },
+    });
+    expect(response.status).toBe(local ? 204 : 200);
+    const deletion = response.headers.getSetCookie()[0];
+    expect(deletion).toMatch(/^__Host-neko_session=;/);
+    expect(deletion).toContain("Expires=Thu, 01 Jan 1970");
+    expect(deletion).toContain("Path=/");
+    expect(tokenVersion).toBe(local ? 0 : 1);
+    expect((await fetch(`${authUrl}/me`, { headers: { Cookie: other.pair } })).status).toBe(local ? 200 : 401);
+  });
+
+  it("revoca ambas cookies al cambiar la contraseña y solo borra la del navegador que hizo el cambio", async () => {
+    const first = await browserLogin();
+    const other = await browserLogin();
+    const response = await fetch(`${authUrl}/change-password`, { method: "PATCH",
+      headers: { ...browserHeaders, Cookie: first.pair, "X-Neko-Session": first.sessionId },
+      body: JSON.stringify({ currentPassword: password, newPassword: "nueva-clave-de-prueba" }),
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.getSetCookie()[0]).toMatch(/^__Host-neko_session=;/);
+    expect(tokenVersion).toBe(1);
+    const revoked = await fetch(`${authUrl}/me`, { headers: { Cookie: other.pair } });
+    expect(revoked.status).toBe(401);
+    expect(revoked.headers.getSetCookie()).toEqual([]);
+  });
+
+  it("protege login, logout y escrituras administrativas contra CSRF y comprueba CORS", async () => {
+    const hostile = "https://otro.example.test";
+    for (const [path, headers] of [
+      ["login", { Origin: hostile, "X-Neko-CSRF": "1" }],
+      ["login", { Origin: origin }],
+      ["logout/local", { "X-Neko-CSRF": "1" }],
+      ["../animes", { Origin: hostile, "X-Neko-CSRF": "1" }],
+    ] as const) {
+      const response = await fetch(`${authUrl}/${path}`, { method: "POST", headers });
+      expect(response.status).toBe(403);
+      expect(response.headers.getSetCookie()).toEqual([]);
+    }
+    const preflight = (requestOrigin: string) => fetch(`${authUrl}/me`, { method: "OPTIONS", headers: {
+      Origin: requestOrigin, "Access-Control-Request-Method": "PATCH", "Access-Control-Request-Headers": "X-Neko-CSRF,X-Neko-Session",
+    } });
+    const allowed = await preflight(origin);
+    expect(allowed.headers.get("access-control-allow-origin")).toBe(origin);
+    expect(allowed.headers.get("access-control-allow-credentials")).toBe("true");
+    expect((await preflight(hostile)).headers.get("access-control-allow-origin")).toBeNull();
+  });
+});
 
 function makeToken(version: number) {
   return jwt.sign({ sub: userId, tokenVersion: version }, jwtSecret);
@@ -122,9 +227,9 @@ describe("PATCH /api/v1/auth/change-password", () => {
     expect((await login(password)).status).toBe(401);
     const freshLogin = await login(next);
     expect(freshLogin.status).toBe(200);
-    const body = await freshLogin.json() as { data: { token: string } };
-    expect(jwt.verify(body.data.token, jwtSecret)).toMatchObject({ tokenVersion: 1 });
-    expect((await getProfile(body.data.token)).status).toBe(200);
+    const token = loginToken(freshLogin);
+    expect(jwt.verify(token, jwtSecret)).toMatchObject({ tokenVersion: 1 });
+    expect((await getProfile(token)).status).toBe(200);
   });
 
   it("rechaza una contraseña actual incorrecta y no escribe", async () => {
@@ -172,7 +277,7 @@ describe("PATCH /api/v1/auth/change-password", () => {
       expect((await postLogout(token)).status).toBe(200);
       const response = await login(password);
       expect(response.status).toBe(200);
-      freshToken = (await response.json() as { data: { token: string } }).data.token;
+      freshToken = loginToken(response);
     } finally {
       write.release();
     }
@@ -237,7 +342,7 @@ describe("Edición y registro de perfil", () => {
   it("traduce a 409 un correo duplicado durante la escritura de registro", async () => {
     create.mockRejectedValueOnce(Object.assign(new Error("duplicate"), { code: 11000, keyPattern: { email: 1 } }));
     const response = await fetch(`${authUrl}/register`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: user.username, email: user.email, password }),
+      method: "POST", headers: browserHeaders, body: JSON.stringify({ username: user.username, email: user.email, password }),
     });
     expect(response.status).toBe(409);
   });
@@ -290,14 +395,9 @@ describe("POST /api/v1/auth/logout", () => {
       await vi.waitFor(() => expect(beforeWrite).toHaveBeenCalledTimes(1));
       expect((await postLogout(oldToken)).status).toBe(200);
 
-      const login = await fetch(`${authUrl}/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: user.email, password }),
-      });
-      expect(login.status).toBe(200);
-      const body = await login.json() as { data: { token: string } };
-      newToken = body.data.token;
+      const response = await login(password);
+      expect(response.status).toBe(200);
+      newToken = loginToken(response);
       expect(jwt.verify(newToken, jwtSecret)).toMatchObject({ sub: userId, tokenVersion: 1 });
       expect((await getProfile(newToken)).status).toBe(200);
     } finally {

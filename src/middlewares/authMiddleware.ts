@@ -1,48 +1,36 @@
 import type { Request, Response, NextFunction } from "express";
-import jwt from "jsonwebtoken";
-import { z } from "zod";
-import { env } from "../config/env.js";
+import { readSessionCookie, SESSION_HEADER, sessionChanged, verifySessionToken } from "../modules/auth/sessionCookie.js";
 import { UserModel } from "../modules/auth/models/userModel.js";
-
-const tokenClaimsSchema = z.object({
-  sub: z.string().regex(/^[0-9a-f]{24}$/i),
-  tokenVersion: z.number().int().nonnegative(),
-});
+import { isSafeMethod } from "./csrfMiddleware.js";
 
 export interface AuthenticatedRequest extends Request {
   user?: {
     id: string;
     role: "user" | "admin";
     tokenVersion: number;
+    credentialId?: string;
   };
 }
 
 export async function authMiddleware(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const cookie = readSessionCookie(req);
   const authorization = req.headers.authorization;
-  if (!authorization?.startsWith("Bearer ")) {
+  const token = cookie ?? (authorization?.startsWith("Bearer ") ? authorization.slice(7) : undefined);
+  if (!token) {
     return res.status(401).json({ success: false, message: "No estás autenticado" });
   }
 
-  const token = authorization.split(" ")[1];
-  if (!token) {
-    return res.status(401).json({ success: false, message: "Token no proporcionado" });
-  }
-
-  let decoded: unknown;
-  try {
-    decoded = jwt.verify(token, env.JWT_SECRET);
-  } catch {
+  const claims = verifySessionToken(token);
+  if (!claims || (cookie && !claims.jti)) {
     return res.status(401).json({ success: false, message: "Token inválido o expirado" });
   }
-
-  const claims = tokenClaimsSchema.safeParse(decoded);
-  if (!claims.success) {
-    return res.status(401).json({ success: false, message: "Token inválido" });
+  if (cookie && !isSafeMethod(req.method) && req.get(SESSION_HEADER) !== claims.jti) {
+    return sessionChanged(res);
   }
 
   let user;
   try {
-    user = await UserModel.findById(claims.data.sub).select("_id role isActive tokenVersion");
+    user = await UserModel.findById(claims.sub).select("_id role isActive tokenVersion");
   } catch (error) {
     return next(error);
   }
@@ -51,10 +39,12 @@ export async function authMiddleware(req: AuthenticatedRequest, res: Response, n
     return res.status(401).json({ success: false, message: "Usuario inexistente o inactivo" });
   }
 
-  if (user.tokenVersion !== claims.data.tokenVersion) {
+  if (user.tokenVersion !== claims.tokenVersion) {
     return res.status(401).json({ success: false, message: "La sesión ha expirado. Inicia sesión nuevamente" });
   }
 
-  req.user = { id: user._id.toString(), role: user.role as "user" | "admin", tokenVersion: claims.data.tokenVersion };
+  req.user = { id: user._id.toString(), role: user.role as "user" | "admin", tokenVersion: claims.tokenVersion,
+    ...(cookie ? { credentialId: claims.jti } : {}),
+  };
   next();
 }
