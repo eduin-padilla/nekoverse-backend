@@ -84,17 +84,12 @@ export async function updateUserProfile(userId: string, data: UpdateProfileInput
 
   const existingUser = await UserModel.findOne({
     _id: { $ne: userId },
-    $or: [
-      ...(data.email !== undefined ? [{ email: data.email }] : []),
-      ...(data.username !== undefined ? [{ username: data.username }] : [])
-    ]
+    username: data.username,
   });
 
   if (existingUser) throw userConflict();
 
-  if (data.username !== undefined) user.username = data.username;
-  if (data.email !== undefined) user.email = data.email;
-
+  user.username = data.username;
   await user.save().catch(rethrowUserWriteError);
 
   return { id: user._id, username: user.username, email: user.email, role: user.role, avatarUrl: user.avatarUrl };

@@ -327,12 +327,54 @@ describe("Edición y registro de perfil", () => {
     }
   });
 
-  it("devuelve el perfil parcial con los campos normalizados y conserva la sesión", async () => {
-    const response = await patch("me", makeToken(0), { username: "  neko_nuevo ", email: " NEKO@EXAMPLE.TEST " });
+  it("detecta un nombre duplicado y no guarda el perfil", async () => {
+    findOne.mockResolvedValueOnce({ username: "neko_nuevo" });
+    const response = await patch("me", makeToken(0), { username: "  neko_nuevo " });
+    expect(response.status).toBe(409);
+    expect(findOne).toHaveBeenCalledWith({ _id: { $ne: userId }, username: "neko_nuevo" });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("actualiza el nombre normalizado y conserva el correo, la cookie y la sesión", async () => {
+    const { pair, sessionId } = await browserLogin();
+    const response = await fetch(`${authUrl}/me`, {
+      method: "PATCH", headers: { ...browserHeaders, Cookie: pair, "X-Neko-Session": sessionId },
+      body: JSON.stringify({ username: "  neko_nuevo " }),
+    });
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ data: { id: userId, username: "neko_nuevo", email: user.email } });
+    expect(save).toHaveBeenCalledOnce();
+    expect(save.mock.contexts[0]).toMatchObject({ username: "neko_nuevo", email: user.email });
+    expect(response.headers.getSetCookie()).toEqual([]);
     expect(tokenVersion).toBe(0);
-    expect(await getProfile(makeToken(0))).toMatchObject({ status: 200 });
+    expect(updateOne).not.toHaveBeenCalled();
+    const restored = await fetch(`${authUrl}/me`, { headers: { Cookie: pair, Origin: origin } });
+    expect(restored.status).toBe(200);
+    expect(await restored.json()).toMatchObject({ sessionId, data: { email: user.email } });
+  });
+
+  it.each([
+    { name: "solo correo", body: { email: "otro@example.test" } },
+    { name: "correo con nombre válido", body: { username: "neko_nuevo", email: "otro@example.test" } },
+    { name: "role con nombre válido", body: { username: "neko_nuevo", role: "admin" } },
+    { name: "password con nombre válido", body: { username: "neko_nuevo", password: "otra-contraseña" } },
+    { name: "tokenVersion con nombre válido", body: { username: "neko_nuevo", tokenVersion: 1 } },
+    { name: "isActive con nombre válido", body: { username: "neko_nuevo", isActive: false } },
+    { name: "cuerpo vacío", body: {} },
+  ])("rechaza $name sin ninguna escritura de perfil", async ({ body }) => {
+    const token = makeToken(0);
+    const response = await patch("me", token, body);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ success: false, errors: { fieldErrors: expect.any(Object) } });
+    expect(findOne).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(updateOne).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    expect(response.headers.getSetCookie()).toEqual([]);
+    expect(tokenVersion).toBe(0);
+    const current = await getProfile(token);
+    expect(current.status).toBe(200);
+    expect(await current.json()).toMatchObject({ data: { username: user.username, email: user.email } });
   });
 
   it("aplica el límite exacto de 72 bytes UTF-8 en ambos esquemas", () => {

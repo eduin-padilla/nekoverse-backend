@@ -14,11 +14,8 @@ export const loginSchema = z.object({
   password: z.string().min(1, "La contraseña es obligatoria").max(72),
 });
 
-export const updateProfileSchema = z.object({
-  username: z.string().trim().min(3, "El usuario debe tener al menos 3 caracteres").max(30).regex(/^[a-zA-Z0-9_]+$/, "El usuario solo puede contener letras, números y guiones bajos").optional(),
-  email: z.string().trim().email("El correo electrónico no es válido").max(254).transform((value) => value.toLowerCase()).optional(),
-}).refine((data) => data.username !== undefined || data.email !== undefined, {
-  message: "Debes proporcionar al menos un campo para actualizar",
+export const updateProfileSchema = z.strictObject({
+  username: z.string().trim().min(3, "El usuario debe tener al menos 3 caracteres").max(30).regex(/^[a-zA-Z0-9_]+$/, "El usuario solo puede contener letras, números y guiones bajos"),
 });
 
 export const changePasswordSchema = z.object({
