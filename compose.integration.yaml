@@ -1,0 +1,19 @@
+name: nekoverse-mongo-integration
+
+services:
+  mongo-integration:
+    image: mongo:8.0
+    command: ["mongod", "--replSet", "nekoverse-integration-rs", "--bind_ip_all"]
+    ports:
+      - "127.0.0.1:${NEKOVERSE_TEST_MONGO_PORT:-37017}:27017"
+    volumes:
+      - mongo-integration-data:/data/db
+      - ./tests/integration/init-replica-set.js:/integration/init-replica-set.js:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--norc", "--quiet", "mongodb://127.0.0.1:27017/admin?directConnection=true", "--file", "/integration/init-replica-set.js"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  mongo-integration-data:
