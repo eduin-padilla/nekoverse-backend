@@ -9,6 +9,7 @@ const userSchema = new Schema(
     isActive: { type: Boolean, default: true, required: true },
     avatarUrl: { type: String, default: "" },
     tokenVersion: { type: Number, default: 0, required: true },
+    sessionPublicationCounter: { type: Number, default: 0, required: true, select: false },
   },
   { timestamps: true, versionKey: false }
 );
